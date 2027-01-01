@@ -2,6 +2,7 @@
 #include <juce_dsp/juce_dsp.h>
 #include "Measurement.h"
 #include "Routing.h"
+#include "Guide.h"
 #include "../../Source/RockmanCore.h"
 #include <atomic>
 #include <array>
@@ -84,6 +85,61 @@ std::vector<float> renderModel(const Plan& plan, rockman::Params params) {
     if(delay<output.size()){std::move(output.begin()+delay,output.end(),output.begin());std::fill(output.end()-delay,output.end(),0);}
     return output;
 }
+juce::String clockText(double travel){
+    const auto minutes=approximateClockMinutes(travel);
+    const auto hours=minutes/60;
+    const auto mins=minutes%60;
+    return juce::String(hours==0?12:hours)+":"+(mins<10?"0":"")+juce::String(mins);
+}
+std::array<double,5> physicalTargets(const rockman::Params& p){
+    return travelTargets(p.gain1,p.gain2,p.bass,p.treble,p.master);
+}
+
+class PedalGuide final : public juce::Component {
+    std::array<double,5> dialPositions{};
+public:
+    void setTargets(const rockman::Params& p){dialPositions=physicalTargets(p);repaint();}
+    void paint(juce::Graphics& g) override {
+        auto area=getLocalBounds().reduced(1);
+        g.setColour(juce::Colour(0xff242b26));g.fillRoundedRectangle(area.toFloat(),8.f);
+        area.reduce(8,3);
+        auto footer=area.removeFromBottom(21);
+        const auto width=area.getWidth()/5;
+        for(size_t i=0;i<dialPositions.size();++i){
+            auto cell=area.removeFromLeft(i==dialPositions.size()-1?area.getWidth():width).reduced(4,0);
+            const auto travel=dialPositions[i];
+            auto name=cell.removeFromTop(20);
+            g.setColour(juce::Colour(0xffedf1e9));g.setFont(15.f);
+            g.drawText(controlNames[i],name,juce::Justification::centred);
+            auto caption=cell.removeFromBottom(22);
+            const auto centre=cell.getCentre().toFloat();
+            const auto radius=std::min(28.f,float(cell.getHeight())*.40f);
+            const auto point=[&](double v,float r){
+                const auto angle=(-135.0+270.0*v)*pi/180.0;
+                return juce::Point<float>(centre.x+float(std::sin(angle))*r,centre.y-float(std::cos(angle))*r);
+            };
+            for(int tick=0;tick<5;++tick){
+                const auto a=point(tick*.25,radius+4.f),b=point(tick*.25,radius+8.f);
+                g.setColour(juce::Colour(0xff91a296));g.drawLine(a.x,a.y,b.x,b.y,1.5f);
+            }
+            const auto knob=juce::Rectangle<float>(centre.x-radius,centre.y-radius,2*radius,2*radius);
+            g.setColour(juce::Colour(0xff111713));g.fillEllipse(knob);
+            g.setColour(juce::Colour(0xff67776c));g.drawEllipse(knob,1.5f);
+            const auto tip=point(travel,radius-4.f);
+            g.setColour(juce::Colour(0xffb4d18c));g.drawLine(centre.x,centre.y,tip.x,tip.y,3.8f);
+            g.fillEllipse(centre.x-2.f,centre.y-2.f,4.f,4.f);
+            g.setFont(14.f);
+            auto percent=travel*100.0;
+            const auto number=juce::String(percent,std::abs(percent-std::round(percent))<.001?0:1)+"%";
+            const auto desc=(travel<=.00001?juce::String("MIN ~"):travel>=.99999?juce::String("MAX ~"):juce::String("~"))+clockText(travel);
+            g.drawText(number+" | "+desc,caption,juce::Justification::centred);
+        }
+        g.setColour(juce::Colour(0xffaebeb1));g.setFont(12.f);
+        g.drawFittedText(juce::String::fromUTF8("0% = skrajnie w lewo, 50% = środek, 100% = skrajnie w prawo. Zegar orientacyjny; VOLUME = Master."),
+                         footer,juce::Justification::centred,1);
+    }
+};
+
 class Panel final : public juce::Component, private juce::Timer {
     juce::AudioDeviceManager devices;
     Recorder rec;
@@ -104,7 +160,9 @@ class Panel final : public juce::Component, private juce::Timer {
     juce::StringArray inputNames, outputNames;
     juce::String recordedType, recordedDevice, recordedInputName, recordedOutputName;
     int recordedInput=-1, recordedOutput=-1, recordedBuffer=0;
-    juce::Label title, setup, safety, message, gainText, modeText, levelText, toneText, eqText;
+    juce::Label title, setup, safety, message, gainText, modeText, levelText, toneText, eqText, guideInstruction;
+    PedalGuide pedalGuide;
+    juce::ToggleButton positionsConfirmed{juce::String::fromUTF8("Potwierdzam: JHS 424 włączony, wszystkie 5 pokręteł ustawione jak wyżej.")};
     juce::TextButton start{"Start measurement"}, calibrate{"Loopback calibration"}, stop{"STOP"}, save{"Export session"}, previous{"Previous"}, next{"Next"}, settings{"Audio device settings"};
     juce::ToggleButton armed{"I have checked the wiring and levels; monitors muted / direct monitoring off"};
     juce::Slider level, tone, bass, treble, master;
@@ -130,10 +188,27 @@ class Panel final : public juce::Component, private juce::Timer {
     static void configureSlider(juce::Slider& s,double lo,double hi,double val,double interval) {
         s.setRange(lo,hi,interval);s.setValue(val,juce::dontSendNotification);s.setSliderStyle(juce::Slider::LinearHorizontal);s.setTextBoxStyle(juce::Slider::TextBoxRight,false,72,24);
     }
-    rockman::Params params() const {return {float(step/5)/4, float(step%5)/4,float(bass.getValue()/100),float(treble.getValue()/100),float(master.getValue()/100)};}
+    rockman::Params params() const {
+        const auto gain=gainTargets(step);
+        return {float(gain[0]),float(gain[1]),float(bass.getValue()/100),float(treble.getValue()/100),float(master.getValue()/100)};
+    }
     bool calibrated() const {return !baseline.empty()&&calibrationGeneration==rec.generation.load();}
+    void invalidatePedalSettings(){
+        positionsConfirmed.setToggleState(false,juce::dontSendNotification);
+        armed.setToggleState(false,juce::dontSendNotification);
+    }
     void invalidateRoute(){
-        routeConfirmed=false;armed.setToggleState(false,juce::dontSendNotification);
+        routeConfirmed=false;exported=false;invalidatePedalSettings();
+    }
+    bool captureMatchesTargets() const {
+        return rec.status.load()==Status::complete&&rec.plan.mode!=Mode::calibration&&
+            recordedStep==step&&recordedGeneration==rec.generation.load()&&
+            physicalTargets(recordedParams)==physicalTargets(params());
+    }
+    void updateTargetControls(){
+        invalidatePedalSettings();exported=false;
+        if(rec.status.load()==Status::running)rec.stop=true;
+        pedalGuide.setTargets(params());
     }
     static int singleChannel(const juce::BigInteger& mask){
         return mask.countNumberOfSetBits()==1?mask.findNextSetBit(0):-1;
@@ -315,8 +390,27 @@ class Panel final : public juce::Component, private juce::Timer {
         catch(...){say("Driver panel failed.");}
     }
     void updateStep(){
-        gainText.setText("STEP "+juce::String(step+1)+"/25   |   GAIN 1: "+juce::String(step/5*25)+"%   GAIN 2: "+juce::String(step%5*25)+"%   (set physically)",juce::dontSendNotification);
+        gainText.setText(juce::String::fromUTF8("KROK ")+juce::String(step+1)+"/25 | "+juce::String::fromUTF8("Docelowe ustawienia JHS 424"),juce::dontSendNotification);
+        pedalGuide.setTargets(params());
         previous.setEnabled(step>0);next.setEnabled(step<24&&exported);
+    }
+    void updateGuideInstruction(bool ready,bool busy){
+        const auto state=guideStage(ready,calibrated(),busy,busy&&rec.plan.mode==Mode::calibration,
+            captureMatchesTargets(),exported,positionsConfirmed.getToggleState(),armed.getToggleState(),step);
+        const char* instruction="";
+        switch(state){
+            case GuideStage::route: instruction="1. Wybierz sterownik oraz fizyczne wejście i wyjście SSL. Kliknij Apply routing.";break;
+            case GuideStage::calibrate: instruction="2. Odłącz efekt: połącz wybrane wyjście z wejściem liniowym. Sprawdź poziomy, uzbrój i kliknij Loopback calibration.";break;
+            case GuideStage::calibrating: instruction="2. Trwa kalibracja bez efektu. Nie zmieniaj połączeń ani poziomów.";break;
+            case GuideStage::setPedal: instruction="3. Wycisz wyjście. SSL OUT → JHS IN; JHS OUT → SSL IN. Włącz efekt, ustaw pokrętła i potwierdź.";break;
+            case GuideStage::arm: instruction="4. Sprawdź kable, wycisz monitoring, zacznij od niskiego poziomu. Zaznacz potwierdzenie bezpieczeństwa.";break;
+            case GuideStage::measure: instruction="4. Kliknij Start measurement. Nie ruszaj potencjometrów aż do zakończenia.";break;
+            case GuideStage::capture: instruction="4. Trwa pomiar. Nie dotykaj żadnego pokrętła ani okablowania.";break;
+            case GuideStage::exportCapture: instruction="5. Kliknij Export session, zapisz WAV/CSV/JSON dla tych ustawień. Dopiero wtedy przejdź dalej.";break;
+            case GuideStage::next: instruction="5. Pomiar zapisany. Kliknij Next, ustaw nowe pozycje i potwierdź. Zachowaj EQ i VOLUME dla porównywalności.";break;
+            case GuideStage::finished: instruction="Zapisano ostatni krok (25/25). Sprawdź kompletność wszystkich 25 folderów pomiarowych.";break;
+        }
+        guideInstruction.setText(juce::String::fromUTF8(instruction),juce::dontSendNotification);
     }
     void say(const juce::String& s){message.setText(s,juce::dontSendNotification);}
     void begin(bool cal){
@@ -324,6 +418,9 @@ class Panel final : public juce::Component, private juce::Timer {
         if(!armed.getToggleState()){say("Confirm wiring, low hardware output and muted monitoring first.");return;}
         if(!routeReady()){invalidateRoute();say("Select and apply both physical channels before arming.");return;}
         if(!cal&&!calibrated()){say("Run a direct line-output to line-input loopback calibration first, then reconnect JHS.");return;}
+        if(!cal&&!positionsConfirmed.getToggleState()){
+            say(juce::String::fromUTF8("Potwierdź fizyczne pozycje pięciu pokręteł przed pomiarem."));return;
+        }
         if(cal){baseline.clear();latency=0;calibrationGeneration=0;}
         auto m=cal?Mode::calibration:static_cast<Mode>(mode.getSelectedId()-1);
         try {
@@ -339,11 +436,11 @@ class Panel final : public juce::Component, private juce::Timer {
             if(!routeReady())throw std::runtime_error("Audio route changed before capture.");
             rec.start(std::move(plan),recordedGeneration);
             // Require explicit arming each run, including after changing physical patch.
-            armed.setToggleState(false,juce::dontSendNotification);
+            invalidatePedalSettings();
             say(cal?"Calibrating loopback at -40 dBFS peak...":"Capturing hardware response; do not touch controls.");
             updateStep();
         } catch(const std::exception& e){
-            armed.setToggleState(false,juce::dontSendNotification);
+            invalidatePedalSettings();
             if(rec.status.load()!=Status::running)rec.status=Status::aborted;
             say(e.what());handled=true;
         }
@@ -393,12 +490,25 @@ class Panel final : public juce::Component, private juce::Timer {
             hc.close();if(!hc)throw std::runtime_error("Harmonics CSV write failed");
             juce::DynamicObject::Ptr meta=new juce::DynamicObject();
             auto put=[&](const char* k,juce::var v){meta->setProperty(k,v);};
-            put("version","0.1.4");put("audio_device_generation",int(recordedGeneration));
+            put("version","0.1.5");put("audio_device_generation",int(recordedGeneration));
             put("audio_driver_type",recordedType);put("audio_device_name",recordedDevice);
             put("input_channel_index_1based",recordedInput+1);put("input_channel_name",recordedInputName);
             put("output_channel_index_1based",recordedOutput+1);put("output_channel_name",recordedOutputName);
             put("audio_buffer_samples",recordedBuffer);put("sample_rate",p.rate);put("signal_type",int(p.mode));put("level_dbfs_peak",p.levelDb);
             put("gain1",recordedParams.gain1);put("gain2",recordedParams.gain2);put("bass",recordedParams.bass);put("treble",recordedParams.treble);put("master",recordedParams.master);
+            put("pedal_settings_confirmed_by_user",p.mode!=Mode::calibration);
+            if(p.mode!=Mode::calibration){
+                juce::DynamicObject::Ptr controls=new juce::DynamicObject();
+                const auto travel=physicalTargets(recordedParams);
+                for(size_t i=0;i<travel.size();++i){
+                    juce::DynamicObject::Ptr knob=new juce::DynamicObject();
+                    knob->setProperty("travel_percent",travel[i]*100.0);
+                    knob->setProperty("clock_approx",clockText(travel[i]));
+                    controls->setProperty(controlKeys[i],juce::var(knob.get()));
+                }
+                put("pedal_control_targets",juce::var(controls.get()));
+                put("pedal_control_note","User-confirmed positions, not sensor readings. Clock assumes schematic 270-degree travel.");
+            }
             put("wizard_step",recordedStep+1);put("loopback_correction_used",calibrationUsed);put("latency_samples",int(p.mode==Mode::calibration?latency:usedLatency));
             put("input_peak_dbfs",db(rec.peak.load()));put("thd_h2_to_h10_percent",p.mode==Mode::sine?num(thd.thdPercent):juce::var());
             put("model_thd_percent",p.mode==Mode::sine?num(modelThd.thdPercent):juce::var());
@@ -406,7 +516,7 @@ class Panel final : public juce::Component, private juce::Timer {
             juce::Array<juce::var> seg;for(auto s:p.segments){juce::DynamicObject::Ptr obj=new juce::DynamicObject;obj->setProperty("hz",s.hz);obj->setProperty("begin",juce::int64(s.begin));obj->setProperty("end",juce::int64(s.end));seg.add(juce::var(obj.get()));}put("analysis_segments",seg);
             put("note","Digital levels only. No absolute voltage or impedance calibration; hardware and model level mismatch is possible.");
             if(!path.getChildFile("session.json").replaceWithText(juce::JSON::toString(juce::var(meta.get()))))throw std::runtime_error("JSON write failed");
-            exported=p.mode!=Mode::calibration;updateStep();say("Saved: "+path.getFullPathName());
+            exported=captureMatchesTargets();updateStep();say("Saved: "+path.getFullPathName());
         }catch(const std::exception& e){say("Export failed: "+juce::String(e.what()));}
     }
     void chooseExport(){
@@ -429,8 +539,9 @@ class Panel final : public juce::Component, private juce::Timer {
         routeOut.setEnabled(canConfigure&&!outputNames.isEmpty());
         applyRoute.setEnabled(canConfigure&&routeIn.getSelectedId()>0&&routeOut.getSelectedId()>0);
         armed.setEnabled(!busy&&!chooser&&ready);
+        positionsConfirmed.setEnabled(!busy&&!chooser&&ready&&calibrated());
         const bool canRun=!busy&&!chooser&&ready&&armed.getToggleState();
-        start.setEnabled(canRun&&calibrated());calibrate.setEnabled(canRun);stop.setEnabled(busy);save.setEnabled(!busy&&handled&&rec.status.load()==Status::complete&&!chooser);
+        start.setEnabled(canRun&&calibrated()&&positionsConfirmed.getToggleState());calibrate.setEnabled(canRun);stop.setEnabled(busy);save.setEnabled(!busy&&handled&&rec.status.load()==Status::complete&&!chooser);
         previous.setEnabled(!busy&&step>0&&!chooser);next.setEnabled(!busy&&step<24&&exported&&!chooser);
         settings.setEnabled(!busy&&!chooser);deviceSettings.setEnabled(!busy);mode.setEnabled(!busy);level.setEnabled(!busy);tone.setEnabled(!busy);bass.setEnabled(!busy);treble.setEnabled(!busy);master.setEnabled(!busy);
         if(busy){auto total=rec.plan.stimulus.size();auto done=rec.progress.load();say("Capturing "+juce::String(int(100*done/std::max<size_t>(total,1)))+"% | input peak "+juce::String(db(rec.peak.load()),1)+" dBFS");}
@@ -441,6 +552,7 @@ class Panel final : public juce::Component, private juce::Timer {
             " | Active output: "+(device?channelName(outputNames,singleChannel(device->getActiveOutputChannels())):"none"),
             juce::dontSendNotification);
         routeStatus.setColour(juce::Label::textColourId,juce::Colour(ready?colorGreen:colorGold));
+        updateGuideInstruction(ready,busy);
         repaint();
     }
     void drawGraph(juce::Graphics& g,juce::Rectangle<int> r,bool isResponse){
@@ -471,10 +583,19 @@ public:
         routeIn.onChange=[this]{if(rec.status.load()==Status::running)rec.stop=true;invalidateRoute();say("Input changed. Apply routing, then arm.");};
         routeOut.onChange=[this]{if(rec.status.load()==Status::running)rec.stop=true;invalidateRoute();say("Output changed. Apply routing, then arm.");};
         applyRoute.onClick=[this]{applyRouting();};configureLabel(gainText,"");
-        configureLabel(modeText,"SIGNAL");configureLabel(levelText,"LEVEL (dBFS peak)");configureLabel(toneText,"SINE (Hz)");configureLabel(eqText,"BASS / TREBLE / MASTER (physical positions)");
+        configureLabel(modeText,"SIGNAL");configureLabel(levelText,"LEVEL (dBFS peak)");configureLabel(toneText,"SINE (Hz)");
+        configureLabel(eqText,juce::String::fromUTF8("Zmień cel: BASS (-100..100) / TREBLE (-100..100) / VOLUME (0..100). Do siatki 25 zachowaj te wartości."),13);
+        configureLabel(guideInstruction,"",14);
+        guideInstruction.setColour(juce::Label::textColourId,juce::Colour(colorGreen));
+        positionsConfirmed.onClick=[this]{
+            armed.setToggleState(false,juce::dontSendNotification);
+        };
         mode.addItem("Stepped sine sweep",1);mode.addItem("Sine / THD",2);mode.addItem("Multitone",3);mode.addItem("Impulse",4);mode.setSelectedId(1);
         configureSlider(level,-80,-18,-40,1);configureSlider(tone,20,10000,1000,1);configureSlider(bass,-100,100,0,1);configureSlider(treble,-100,100,0,1);configureSlider(master,0,100,50,1);
-        for(auto* c:std::initializer_list<juce::Component*>{&title,&setup,&safety,&message,&gainText,&modeText,&levelText,&toneText,&eqText,&mode,&level,&tone,&bass,&treble,&master,&start,&calibrate,&stop,&save,&previous,&next,&settings,&armed,&routeInLabel,&routeOutLabel,&routeStatus,&routeIn,&routeOut,&applyRoute})addAndMakeVisible(c);
+        bass.onValueChange=[this]{updateTargetControls();};
+        treble.onValueChange=[this]{updateTargetControls();};
+        master.onValueChange=[this]{updateTargetControls();};
+        for(auto* c:std::initializer_list<juce::Component*>{&title,&setup,&safety,&message,&gainText,&modeText,&levelText,&toneText,&eqText,&mode,&level,&tone,&bass,&treble,&master,&start,&calibrate,&stop,&save,&previous,&next,&settings,&armed,&routeInLabel,&routeOutLabel,&routeStatus,&routeIn,&routeOut,&applyRoute,&guideInstruction,&pedalGuide,&positionsConfirmed})addAndMakeVisible(c);
         // Use our own device settings instead of JUCE's selector: its built-in
         // Test button can bypass the measurement generator's routing interlock.
         addChildComponent(deviceSettings);
@@ -515,9 +636,10 @@ public:
             catch(...){say("Audio initialization failed with an unknown error.");}
         };
         start.onClick=[this]{begin(false);};calibrate.onClick=[this]{begin(true);};stop.onClick=[this]{rec.stop=true;};save.onClick=[this]{chooseExport();};
-        previous.onClick=[this]{if(step>0){--step;exported=false;armed.setToggleState(false,juce::dontSendNotification);updateStep();}};next.onClick=[this]{if(step<24&&exported){++step;exported=false;armed.setToggleState(false,juce::dontSendNotification);updateStep();}};
+        previous.onClick=[this]{if(rec.status.load()!=Status::running&&step>0){--step;updateTargetControls();updateStep();}};
+        next.onClick=[this]{if(rec.status.load()!=Status::running&&step<24&&exported){++step;updateTargetControls();updateStep();}};
         // Set bounds only after every child has been configured.
-        setSize(1100,820);updateStep();timerCallback();startTimerHz(12);
+        setSize(1100,940);updateStep();timerCallback();startTimerHz(12);
     }
     ~Panel() override {
         stopTimer();rec.stop=true;
@@ -556,6 +678,13 @@ public:
         applyRoute.setBounds(routeControls.removeFromLeft(180));
         routeStatus.setBounds(r.removeFromTop(24));
         auto wizard=r.removeFromTop(35);gainText.setBounds(wizard.removeFromLeft(690));previous.setBounds(wizard.removeFromLeft(95));next.setBounds(wizard.removeFromLeft(95));
+        guideInstruction.setBounds(r.removeFromTop(30));
+        const auto guideVisible=!deviceSettings.isVisible();
+        pedalGuide.setVisible(guideVisible);positionsConfirmed.setVisible(guideVisible);
+        if(guideVisible){
+            pedalGuide.setBounds(r.removeFromTop(135));
+            positionsConfirmed.setBounds(r.removeFromTop(27));
+        }
         auto labels=r.removeFromTop(23);modeText.setBounds(labels.removeFromLeft(300));levelText.setBounds(labels.removeFromLeft(300));toneText.setBounds(labels.removeFromLeft(260));
         auto controls=r.removeFromTop(34);mode.setBounds(controls.removeFromLeft(290));controls.removeFromLeft(10);level.setBounds(controls.removeFromLeft(290));controls.removeFromLeft(10);tone.setBounds(controls.removeFromLeft(250));
         eqText.setBounds(r.removeFromTop(23));auto eq=r.removeFromTop(34);bass.setBounds(eq.removeFromLeft(320));treble.setBounds(eq.removeFromLeft(320));master.setBounds(eq.removeFromLeft(320));
@@ -578,13 +707,22 @@ private: juce::Rectangle<int> plot;
 class Application : public juce::JUCEApplication {
     class Window : public juce::DocumentWindow {
     public:
-        Window():DocumentWindow("Rockman 424 Analyzer",juce::Colour(0xff171c19),DocumentWindow::allButtons){setUsingNativeTitleBar(true);setContentOwned(new Panel,true);setResizable(true,false);setResizeLimits(1050,760,1920,1400);centreWithSize(1100,820);setVisible(true);}
+        Window():DocumentWindow("Rockman 424 Analyzer",juce::Colour(0xff171c19),DocumentWindow::allButtons){
+            setUsingNativeTitleBar(true);setContentOwned(new Panel,true);setResizable(true,false);
+            setResizeLimits(1000,700,1920,1400);
+            int w=1100,h=940;
+            if(auto* display=juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()){
+                w=std::clamp(display->userArea.getWidth()-24,1000,1100);
+                h=std::clamp(display->userArea.getHeight()-30,700,940);
+            }
+            centreWithSize(w,h);setVisible(true);
+        }
         void closeButtonPressed() override {juce::JUCEApplication::getInstance()->systemRequestedQuit();}
     };
     std::unique_ptr<Window> window;
 public:
     const juce::String getApplicationName() override{return "Rockman 424 Analyzer";}
-    const juce::String getApplicationVersion() override{return "0.1.4";}
+    const juce::String getApplicationVersion() override{return "0.1.5";}
     void initialise(const juce::String&) override{window=std::make_unique<Window>();}
     void shutdown() override{window.reset();}
 };

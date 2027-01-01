@@ -1,4 +1,4 @@
-# Rockman 424 Analyzer v0.1.4 (experimental)
+# Rockman 424 Analyzer v0.1.5 (experimental)
 
 Native C++20/JUCE 8.0.11 desktop measurement application for Windows x64. Built separately from the VST3; the existing plugin files are unchanged. ASIO enabled on Windows using the bundled JUCE headers; install SSL's official SSL 12 ASIO driver independently. No claim of hardware compatibility until physical testing. Check JUCE and ASIO licensing before distributing binaries.
 
@@ -18,6 +18,14 @@ The Actions workflow builds and uploads the executable as an artifact if success
 - Click **Apply routing**. The app explicitly requests only those two mono channels and checks that the driver activated exactly them. Read the displayed active input/output and CONFIRMED status before arming. On any failure it stays locked, and no generator signal is emitted. Opening device settings, changing a route or restarting/changing the audio device locks the generator; select/apply again and re-arm. Recalibrate after any route or device settings change.
 - Example only: if a dedicated physical line output and physical line input are available, wire the selected output to the JHS input and JHS output to the selected line input. Names and availability depend on the driver and hardware; verify in SSL 360° and on the actual interface. The app cannot detect external mixer routing or analogue wiring. Keep monitors and headphones muted and direct monitoring/loopback disabled throughout.
 - Session JSON records the driver type/device, 1-based driver channel indices, channel names and buffer size used for the captured session. Routing unit tests check packed and sparse driver callback buffers, ambiguous channel rejection, silence and device-generation locking; they are not a physical SSL test.
+
+## On-screen pedal guide (v0.1.5)
+The Polish guided workflow explains routing, direct loopback calibration, connecting and engaging the JHS, setting the five physical knobs, confirming safe levels, recording, exporting and advancing. The app draws GAIN 1, GAIN 2, BASS, TREBLE and VOLUME (Master) with pointer, percentage of mechanical travel, and approximate clock position. Zero means the fully counterclockwise stop, 50% half travel, and 100% fully clockwise. The clock schematic assumes a 270-degree sweep (7:30 to 4:30) solely as a visual aid, not a verified JHS potentiometer angle. MIN/MAX and percentage take precedence. Actual controls are set manually; there is no remote knob or bypass sensing.
+- The 25 gain pairs progress from 0/0 through 0/25 etc. to 100/100. BASS and TREBLE default to the midpoint (model value 0), and VOLUME defaults to 50%. EQ sliders -100..+100 correspond to physical 0..100% travel. VOLUME is normalized 0..100%.
+- Keep EQ and VOLUME fixed for a comparable 25-point set. If analogue levels cause overload, stop and correct levels safely before re-calibration and a new capture.
+- The measurement button remains locked until the user confirms the pedal is engaged and the five physical settings match the diagram, in addition to the prior routing, calibration and safety gates. Target changes, new steps and device changes clear confirmation and disarm the generator.
+- Export saves the measured step and its frozen target positions (percentage of physical travel and approximate clock), labeled as user-confirmed rather than independently sensed. Next is unlocked only after exporting a capture matching the current step, device generation and targets. Previous can revisit a step; the workflow is manual, not a persistent completed-step database.
+- Control labels follow the JHS manual: https://shop.warwick.de/media/74/69/91/1755130050/846689d28c1bf8a2_JHS_424_Manual_EN_DE_FR.pdf.pdf
 
 ## Safe setup and calibration
 1. Disconnect/turn down speakers and headphones, disable direct monitoring and any loopback/DAW monitoring, set interface output to minimum. Turn phantom power off. Select ASIO in Audio device settings, then explicitly select and apply one physical input and one physical output, preferably dedicated line channels. Never use a headphone or speaker power output. Close REAPER if it holds the driver.
