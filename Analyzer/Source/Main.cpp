@@ -153,7 +153,7 @@ class Panel final : public juce::Component, private juce::Timer {
                 // FFT of stable section for tones; use center of waveform for impulse.
                 size_t n=8192;while(n>2&&n>s.end-s.begin)n/=2;
                 size_t modelBegin=s.begin;
-                if(p.mode==Mode::impulse){modelBegin=s.begin-size_t(p.rate*.5);begin=modelBegin+usedLatency;}
+                if(p.mode==Mode::impulse){modelBegin=s.begin-size_t(p.rate*.5)-n/2;begin=modelBegin+usedLatency;}
                 fft=spectrum(y,begin,n);if(!model.empty())modelFft=spectrum(model,modelBegin,n);
                 if(p.mode==Mode::sine){thd=harmonics(y,begin,s.end+usedLatency,s.hz,p.rate);modelThd=harmonics(model,s.begin,s.end,s.hz,p.rate);}
             }
