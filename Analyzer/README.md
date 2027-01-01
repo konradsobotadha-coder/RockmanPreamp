@@ -1,4 +1,4 @@
-# Rockman 424 Analyzer v0.1.3 (experimental)
+# Rockman 424 Analyzer v0.1.4 (experimental)
 
 Native C++20/JUCE 8.0.11 desktop measurement application for Windows x64. Built separately from the VST3; the existing plugin files are unchanged. ASIO enabled on Windows using the bundled JUCE headers; install SSL's official SSL 12 ASIO driver independently. No claim of hardware compatibility until physical testing. Check JUCE and ASIO licensing before distributing binaries.
 
@@ -11,9 +11,9 @@ ctest --test-dir analyzer-build -C Release --output-on-failure
 ```
 The Actions workflow builds and uploads the executable as an artifact if successful.
 
-## Audio device and explicit routing (v0.1.3)
+## Audio device and explicit routing (v0.1.4)
 - Start the app without an attached interface: no audio device is opened until **Audio device settings** is clicked.
-- In SSL's case select the installed SSL ASIO driver and desired sample rate/buffer; close device settings.
+- In SSL's case select the installed SSL ASIO driver, select the shared SSL 12 device, click **Open device**, choose the sample rate/buffer and click **Apply format** if needed; then close device settings. There is deliberately no built-in test-tone button in device settings.
 - Select the **MEASUREMENT INPUT** (return from the pedal) and **GENERATOR OUTPUT** (send to the pedal) independently. Dropdowns list actual driver-reported channel numbers and names, not an assumed SSL port layout. Prefer physical line channels; avoid monitor/headphone, digital or virtual loopback channels unless intentionally required.
 - Click **Apply routing**. The app explicitly requests only those two mono channels and checks that the driver activated exactly them. Read the displayed active input/output and CONFIRMED status before arming. On any failure it stays locked, and no generator signal is emitted. Opening device settings, changing a route or restarting/changing the audio device locks the generator; select/apply again and re-arm. Recalibrate after any route or device settings change.
 - Example only: if a dedicated physical line output and physical line input are available, wire the selected output to the JHS input and JHS output to the selected line input. Names and availability depend on the driver and hardware; verify in SSL 360° and on the actual interface. The app cannot detect external mixer routing or analogue wiring. Keep monitors and headphones muted and direct monitoring/loopback disabled throughout.

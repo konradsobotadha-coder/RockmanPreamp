@@ -87,8 +87,13 @@ std::vector<float> renderModel(const Plan& plan, rockman::Params params) {
 class Panel final : public juce::Component, private juce::Timer {
     juce::AudioDeviceManager devices;
     Recorder rec;
-    std::unique_ptr<juce::AudioDeviceSelectorComponent> selector;
-    juce::Viewport audioViewport;
+    juce::Component deviceSettings;
+    juce::Label driverLabel, endpointInLabel, endpointOutLabel, rateLabel, bufferLabel;
+    juce::ComboBox driverType, endpointIn, endpointOut, rateChoice, bufferChoice;
+    juce::TextButton openDevice{"Open device"}, applyFormat{"Apply format"}, driverPanel{"Driver control panel"};
+    juce::StringArray inputDevices, outputDevices;
+    juce::Array<double> rates;
+    juce::Array<int> buffers;
     juce::Label routeInLabel, routeOutLabel, routeStatus;
     juce::ComboBox routeIn, routeOut;
     juce::TextButton applyRoute{"Apply routing"};
@@ -138,7 +143,7 @@ class Panel final : public juce::Component, private juce::Timer {
         return juce::String(index+1)+": "+names[index];
     }
     bool routeReady() const {
-        if(audioViewport.isVisible()||
+        if(deviceSettings.isVisible()||
            !authorizedRoute(routeConfirmed,confirmedGeneration,rec.generation.load(),rec.rate.load()))return false;
         auto* device=devices.getCurrentAudioDevice();
         if(!device||device->getTypeName()!=approvedType||device->getName()!=approvedDevice)return false;
@@ -161,7 +166,7 @@ class Panel final : public juce::Component, private juce::Timer {
         for(int i=0;i<out.size();++i)routeOut.addItem(channelName(out,i),i+1);
     }
     void applyRouting(){
-        if(rec.status.load()==Status::running||audioViewport.isVisible()||chooser)return;
+        if(rec.status.load()==Status::running||deviceSettings.isVisible()||chooser)return;
         invalidateRoute();
         auto* device=devices.getCurrentAudioDevice();
         const int in=routeIn.getSelectedId()-1,out=routeOut.getSelectedId()-1;
@@ -202,6 +207,112 @@ class Panel final : public juce::Component, private juce::Timer {
             say("Routing confirmed. Check physical cables and levels; arm before calibration or measurement.");
         }catch(const std::exception& e){say("Routing failed: "+juce::String(e.what()));}
         catch(...){say("Routing failed with an unknown error.");}
+    }
+    juce::AudioIODeviceType* selectedDriver(){
+        auto& types=devices.getAvailableDeviceTypes();
+        const int index=driverType.getSelectedId()-1;
+        return index>=0&&index<types.size()?types[index]:nullptr;
+    }
+    void refreshFormats(){
+        auto* device=devices.getCurrentAudioDevice();
+        rates=device?device->getAvailableSampleRates():juce::Array<double>{};
+        buffers=device?device->getAvailableBufferSizes():juce::Array<int>{};
+        rateChoice.clear(juce::dontSendNotification);bufferChoice.clear(juce::dontSendNotification);
+        for(int i=0;i<rates.size();++i){
+            rateChoice.addItem(juce::String(rates[i],0)+" Hz",i+1);
+            if(device&&std::abs(rates[i]-device->getCurrentSampleRate())<.5)
+                rateChoice.setSelectedId(i+1,juce::dontSendNotification);
+        }
+        for(int i=0;i<buffers.size();++i){
+            bufferChoice.addItem(juce::String(buffers[i])+" samples",i+1);
+            if(device&&buffers[i]==device->getCurrentBufferSizeSamples())
+                bufferChoice.setSelectedId(i+1,juce::dontSendNotification);
+        }
+        rateChoice.setEnabled(!rates.isEmpty());bufferChoice.setEnabled(!buffers.isEmpty());
+        applyFormat.setEnabled(device!=nullptr);driverPanel.setEnabled(device&&device->hasControlPanel());
+    }
+    void refreshEndpoints(){
+        auto* type=selectedDriver();
+        const bool separate=type&&type->hasSeparateInputsAndOutputs();
+        inputDevices=type?type->getDeviceNames(true):juce::StringArray{};
+        outputDevices=type?type->getDeviceNames(false):juce::StringArray{};
+        endpointIn.clear(juce::dontSendNotification);endpointOut.clear(juce::dontSendNotification);
+        for(int i=0;i<inputDevices.size();++i)endpointIn.addItem(inputDevices[i],i+1);
+        for(int i=0;i<outputDevices.size();++i)endpointOut.addItem(outputDevices[i],i+1);
+        const auto config=devices.getAudioDeviceSetup();
+        endpointIn.setSelectedId(inputDevices.indexOf(config.inputDeviceName)+1,juce::dontSendNotification);
+        endpointOut.setSelectedId(outputDevices.indexOf(config.outputDeviceName)+1,juce::dontSendNotification);
+        endpointInLabel.setText(separate?"INPUT DEVICE":"INPUT DEVICE (shared)",juce::dontSendNotification);
+        endpointOutLabel.setText(separate?"OUTPUT DEVICE":"AUDIO DEVICE",juce::dontSendNotification);
+        endpointIn.setEnabled(separate);endpointOut.setEnabled(type!=nullptr);
+        openDevice.setEnabled(type!=nullptr);
+        refreshFormats();refreshRouteMenus(true);
+    }
+    void changeDriver(){
+        if(!deviceSettings.isVisible()||rec.status.load()==Status::running)return;
+        invalidateRoute();baseline.clear();
+        try {
+            if(auto* type=selectedDriver()){
+                const auto typeName=type->getTypeName();
+                devices.setCurrentAudioDeviceType(typeName,true);
+                refreshEndpoints();say("Choose the audio device and click Open device.");
+            }
+        }catch(const std::exception& e){say("Driver selection failed: "+juce::String(e.what()));}
+        catch(...){say("Driver selection failed.");}
+    }
+    void openSelectedDevice(){
+        if(!deviceSettings.isVisible()||rec.status.load()==Status::running)return;
+        invalidateRoute();baseline.clear();
+        auto* type=selectedDriver();
+        if(!type)return;
+        const int in=endpointIn.getSelectedId()-1,out=endpointOut.getSelectedId()-1;
+        const bool separate=type->hasSeparateInputsAndOutputs();
+        if(out<0||out>=outputDevices.size()||(separate&&(in<0||in>=inputDevices.size()))){
+            say("Select an input and output device (or one shared ASIO device).");return;
+        }
+        const auto outName=outputDevices[out],inName=separate?inputDevices[in]:outName;
+        try {
+            if(devices.getCurrentAudioDeviceType()!=type->getTypeName())
+                devices.setCurrentAudioDeviceType(type->getTypeName(),true);
+            auto config=devices.getAudioDeviceSetup();
+            config.inputDeviceName=inName;config.outputDeviceName=outName;
+            config.useDefaultInputChannels=true;config.useDefaultOutputChannels=true;
+            config.sampleRate=0;config.bufferSize=0;
+            const auto error=devices.setAudioDeviceSetup(config,true);
+            refreshEndpoints();
+            say(error.isNotEmpty()?"Audio device: "+error:juce::String("Device opened. Set format if needed, close settings and apply routing."));
+        }catch(const std::exception& e){say("Device open failed: "+juce::String(e.what()));}
+        catch(...){say("Device open failed.");}
+    }
+    void applyAudioFormat(){
+        if(!deviceSettings.isVisible()||rec.status.load()==Status::running)return;
+        invalidateRoute();baseline.clear();
+        auto* device=devices.getCurrentAudioDevice();
+        const int r=rateChoice.getSelectedId()-1,b=bufferChoice.getSelectedId()-1;
+        if(!device||r<0||r>=rates.size()||b<0||b>=buffers.size()){
+            say("Select a sample rate and buffer size first.");return;
+        }
+        try {
+            auto config=devices.getAudioDeviceSetup();config.sampleRate=rates[r];config.bufferSize=buffers[b];
+            const auto error=devices.setAudioDeviceSetup(config,true);
+            refreshFormats();refreshRouteMenus(true);
+            say(error.isNotEmpty()?"Audio format: "+error:juce::String("Audio format applied. Routing must be confirmed again."));
+        }catch(const std::exception& e){say("Audio format failed: "+juce::String(e.what()));}
+        catch(...){say("Audio format failed.");}
+    }
+    void showDriverPanel(){
+        if(!deviceSettings.isVisible()||rec.status.load()==Status::running)return;
+        invalidateRoute();baseline.clear();
+        try {
+            if(auto* device=devices.getCurrentAudioDevice();device&&device->hasControlPanel()){
+                if(device->showControlPanel()){
+                    devices.closeAudioDevice();devices.restartLastAudioDevice();
+                }
+                refreshEndpoints();
+                say("Driver settings closed. Apply routing again.");
+            }
+        }catch(const std::exception& e){say("Driver panel failed: "+juce::String(e.what()));}
+        catch(...){say("Driver panel failed.");}
     }
     void updateStep(){
         gainText.setText("STEP "+juce::String(step+1)+"/25   |   GAIN 1: "+juce::String(step/5*25)+"%   GAIN 2: "+juce::String(step%5*25)+"%   (set physically)",juce::dontSendNotification);
@@ -282,7 +393,7 @@ class Panel final : public juce::Component, private juce::Timer {
             hc.close();if(!hc)throw std::runtime_error("Harmonics CSV write failed");
             juce::DynamicObject::Ptr meta=new juce::DynamicObject();
             auto put=[&](const char* k,juce::var v){meta->setProperty(k,v);};
-            put("version","0.1.3");put("audio_device_generation",int(recordedGeneration));
+            put("version","0.1.4");put("audio_device_generation",int(recordedGeneration));
             put("audio_driver_type",recordedType);put("audio_device_name",recordedDevice);
             put("input_channel_index_1based",recordedInput+1);put("input_channel_name",recordedInputName);
             put("output_channel_index_1based",recordedOutput+1);put("output_channel_name",recordedOutputName);
@@ -313,7 +424,7 @@ class Panel final : public juce::Component, private juce::Timer {
         refreshRouteMenus();
         const bool ready=routeReady();
         if(!ready&&routeConfirmed)invalidateRoute();
-        const bool canConfigure=!busy&&!chooser&&!audioViewport.isVisible();
+        const bool canConfigure=!busy&&!chooser&&!deviceSettings.isVisible();
         routeIn.setEnabled(canConfigure&&!inputNames.isEmpty());
         routeOut.setEnabled(canConfigure&&!outputNames.isEmpty());
         applyRoute.setEnabled(canConfigure&&routeIn.getSelectedId()>0&&routeOut.getSelectedId()>0);
@@ -321,7 +432,7 @@ class Panel final : public juce::Component, private juce::Timer {
         const bool canRun=!busy&&!chooser&&ready&&armed.getToggleState();
         start.setEnabled(canRun&&calibrated());calibrate.setEnabled(canRun);stop.setEnabled(busy);save.setEnabled(!busy&&handled&&rec.status.load()==Status::complete&&!chooser);
         previous.setEnabled(!busy&&step>0&&!chooser);next.setEnabled(!busy&&step<24&&exported&&!chooser);
-        settings.setEnabled(!busy&&!chooser);if(selector)selector->setEnabled(!busy);mode.setEnabled(!busy);level.setEnabled(!busy);tone.setEnabled(!busy);bass.setEnabled(!busy);treble.setEnabled(!busy);master.setEnabled(!busy);
+        settings.setEnabled(!busy&&!chooser);deviceSettings.setEnabled(!busy);mode.setEnabled(!busy);level.setEnabled(!busy);tone.setEnabled(!busy);bass.setEnabled(!busy);treble.setEnabled(!busy);master.setEnabled(!busy);
         if(busy){auto total=rec.plan.stimulus.size();auto done=rec.progress.load();say("Capturing "+juce::String(int(100*done/std::max<size_t>(total,1)))+"% | input peak "+juce::String(db(rec.peak.load()),1)+" dBFS");}
         auto* device=devices.getCurrentAudioDevice();
         setup.setText((device?device->getTypeName()+" / "+device->getName()+" / "+juce::String(rec.rate.load())+" Hz":"No device")+" | "+(calibrated()?"loopback ready":"calibration needed"),juce::dontSendNotification);
@@ -364,29 +475,42 @@ public:
         mode.addItem("Stepped sine sweep",1);mode.addItem("Sine / THD",2);mode.addItem("Multitone",3);mode.addItem("Impulse",4);mode.setSelectedId(1);
         configureSlider(level,-80,-18,-40,1);configureSlider(tone,20,10000,1000,1);configureSlider(bass,-100,100,0,1);configureSlider(treble,-100,100,0,1);configureSlider(master,0,100,50,1);
         for(auto* c:std::initializer_list<juce::Component*>{&title,&setup,&safety,&message,&gainText,&modeText,&levelText,&toneText,&eqText,&mode,&level,&tone,&bass,&treble,&master,&start,&calibrate,&stop,&save,&previous,&next,&settings,&armed,&routeInLabel,&routeOutLabel,&routeStatus,&routeIn,&routeOut,&applyRoute})addAndMakeVisible(c);
-        addChildComponent(audioViewport);
-        audioViewport.setScrollBarsShown(true,false);
+        // Use our own device settings instead of JUCE's selector: its built-in
+        // Test button can bypass the measurement generator's routing interlock.
+        addChildComponent(deviceSettings);
+        configureLabel(driverLabel,"DRIVER TYPE",13);
+        configureLabel(endpointInLabel,"INPUT DEVICE",13);configureLabel(endpointOutLabel,"OUTPUT DEVICE",13);
+        configureLabel(rateLabel,"SAMPLE RATE",13);configureLabel(bufferLabel,"BUFFER SIZE",13);
+        driverType.setTextWhenNothingSelected("Select audio driver");
+        endpointOut.setTextWhenNothingSelected("Select device");endpointIn.setTextWhenNothingSelected("Select input / shared device");
+        for(auto* c:std::initializer_list<juce::Component*>{&driverLabel,&endpointInLabel,&endpointOutLabel,&rateLabel,&bufferLabel,&driverType,&endpointIn,&endpointOut,&rateChoice,&bufferChoice,&openDevice,&applyFormat,&driverPanel})deviceSettings.addAndMakeVisible(c);
+        driverType.onChange=[this]{changeDriver();};
+        openDevice.onClick=[this]{openSelectedDevice();};applyFormat.onClick=[this]{applyAudioFormat();};
+        driverPanel.onClick=[this]{showDriverPanel();};
         settings.onClick=[this]{
             if(rec.status.load()==Status::running||chooser)return;
             invalidateRoute();baseline.clear();
-            if(audioViewport.isVisible()){
-                audioViewport.setVisible(false);settings.setButtonText("Audio device settings");
+            if(deviceSettings.isVisible()){
+                deviceSettings.setVisible(false);settings.setButtonText("Audio device settings");
                 refreshRouteMenus(true);say("Select measurement input and generator output, then Apply routing.");
                 resized();return;
             }
             try {
+                juce::String initializationError;
                 if(!audioInitialized){
-                    auto error=devices.initialise(1,1,nullptr,true);
+                    initializationError=devices.initialise(1,1,nullptr,true);
                     devices.addAudioCallback(&rec);audioInitialized=true;
-                    if(error.isNotEmpty())say("Audio setup: "+error);
                 }
-                if(!selector){
-                    // Driver/sample rate/buffer setup stays separate from explicit measurement routing.
-                    selector=std::make_unique<juce::AudioDeviceSelectorComponent>(devices,1,1,1,1,false,false,false,false);
-                    audioViewport.setViewedComponent(selector.get(),false);
+                driverType.clear(juce::dontSendNotification);
+                auto& types=devices.getAvailableDeviceTypes();
+                for(int i=0;i<types.size();++i){
+                    driverType.addItem(types[i]->getTypeName(),i+1);
+                    if(types[i]->getTypeName()==devices.getCurrentAudioDeviceType())
+                        driverType.setSelectedId(i+1,juce::dontSendNotification);
                 }
-                audioViewport.setVisible(true);settings.setButtonText("Close device settings");
-                resized();
+                deviceSettings.setVisible(true);settings.setButtonText("Close device settings");
+                refreshEndpoints();resized();
+                say(initializationError.isNotEmpty()?"Audio setup: "+initializationError:juce::String("Select the driver and device. Generator remains locked."));
             }catch(const std::exception& e){say("Audio initialization failed: "+juce::String(e.what()));}
             catch(...){say("Audio initialization failed with an unknown error.");}
         };
@@ -396,15 +520,32 @@ public:
         setSize(1100,820);updateStep();timerCallback();startTimerHz(12);
     }
     ~Panel() override {
-        stopTimer();rec.stop=true;audioViewport.setViewedComponent(nullptr,false);selector.reset();
+        stopTimer();rec.stop=true;
         if(audioInitialized)devices.removeAudioCallback(&rec);devices.closeAudioDevice();
     }
     void resized() override {
         auto r=getLocalBounds().reduced(18);auto top=r.removeFromTop(42);title.setBounds(top.removeFromLeft(650));settings.setBounds(top.removeFromRight(190));
         setup.setBounds(r.removeFromTop(25));safety.setBounds(r.removeFromTop(28));
-        if(audioViewport.isVisible()&&selector){
-            audioViewport.setBounds(r.removeFromTop(280));
-            selector->setSize(std::max(1,audioViewport.getWidth()-18),600);
+        if(deviceSettings.isVisible()){
+            deviceSettings.setBounds(r.removeFromTop(174));
+            auto d=deviceSettings.getLocalBounds();
+            auto row=d.removeFromTop(25);driverLabel.setBounds(row.removeFromLeft(200));
+            driverType.setBounds(row.removeFromLeft(630));
+            d.removeFromTop(7);row=d.removeFromTop(22);
+            endpointInLabel.setBounds(row.removeFromLeft(410));row.removeFromLeft(10);
+            endpointOutLabel.setBounds(row.removeFromLeft(410));
+            row=d.removeFromTop(30);
+            endpointIn.setBounds(row.removeFromLeft(410));row.removeFromLeft(10);
+            endpointOut.setBounds(row.removeFromLeft(410));row.removeFromLeft(10);
+            openDevice.setBounds(row.removeFromLeft(185));
+            d.removeFromTop(5);row=d.removeFromTop(22);
+            rateLabel.setBounds(row.removeFromLeft(250));row.removeFromLeft(10);
+            bufferLabel.setBounds(row.removeFromLeft(250));
+            row=d.removeFromTop(30);
+            rateChoice.setBounds(row.removeFromLeft(250));row.removeFromLeft(10);
+            bufferChoice.setBounds(row.removeFromLeft(250));row.removeFromLeft(10);
+            applyFormat.setBounds(row.removeFromLeft(160));row.removeFromLeft(10);
+            driverPanel.setBounds(row.removeFromLeft(240));
         }
         auto routeLabels=r.removeFromTop(22);
         routeInLabel.setBounds(routeLabels.removeFromLeft(420));routeLabels.removeFromLeft(10);
@@ -443,7 +584,7 @@ class Application : public juce::JUCEApplication {
     std::unique_ptr<Window> window;
 public:
     const juce::String getApplicationName() override{return "Rockman 424 Analyzer";}
-    const juce::String getApplicationVersion() override{return "0.1.3";}
+    const juce::String getApplicationVersion() override{return "0.1.4";}
     void initialise(const juce::String&) override{window=std::make_unique<Window>();}
     void shutdown() override{window.reset();}
 };
