@@ -25,10 +25,23 @@ jobs:
         run: cmake --build analyzer-build --config Release --parallel 4
       - name: Run analysis tests
         run: ctest --test-dir analyzer-build -C Release --output-on-failure
+      - name: Smoke test native application startup
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem analyzer-build/Rockman424Analyzer_artefacts/Release -Filter 'Rockman 424 Analyzer.exe' -Recurse | Select-Object -First 1
+          if (!$exe) { throw 'Expected application executable missing' }
+          $p = Start-Process -FilePath $exe.FullName -PassThru
+          try {
+            Start-Sleep -Seconds 10
+            $p.Refresh()
+            if ($p.HasExited) { throw "Application exited during startup: $($p.ExitCode)" }
+          } finally {
+            if (!$p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
       - name: Package native app
         shell: pwsh
         run: |
-          $exe = Get-ChildItem analyzer-build/Rockman424Analyzer_artefacts/Release -Filter '*.exe' -Recurse | Select-Object -First 1
+          $exe = Get-ChildItem analyzer-build/Rockman424Analyzer_artefacts/Release -Filter 'Rockman 424 Analyzer.exe' -Recurse | Select-Object -First 1
           if (!$exe) { throw 'No executable produced' }
           New-Item -ItemType Directory -Force package | Out-Null
           Copy-Item $exe.FullName package/
