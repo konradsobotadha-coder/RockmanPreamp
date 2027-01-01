@@ -98,6 +98,7 @@ class Panel final : public juce::Component, private juce::Timer {
     unsigned recordedGeneration=0;
     bool handled=true, exported=false;
     bool calibrationUsed=false;
+    bool audioInitialized=false;
     size_t usedLatency=0;
     int recordedStep=0;
     std::unique_ptr<juce::FileChooser> chooser;
@@ -178,7 +179,7 @@ class Panel final : public juce::Component, private juce::Timer {
             hc.close();if(!hc)throw std::runtime_error("Harmonics CSV write failed");
             juce::DynamicObject::Ptr meta=new juce::DynamicObject();
             auto put=[&](const char* k,juce::var v){meta->setProperty(k,v);};
-            put("version","0.1.0");put("audio_device_generation",int(recordedGeneration));put("sample_rate",p.rate);put("signal_type",int(p.mode));put("level_dbfs_peak",p.levelDb);
+            put("version","0.1.2");put("audio_device_generation",int(recordedGeneration));put("sample_rate",p.rate);put("signal_type",int(p.mode));put("level_dbfs_peak",p.levelDb);
             put("gain1",recordedParams.gain1);put("gain2",recordedParams.gain2);put("bass",recordedParams.bass);put("treble",recordedParams.treble);put("master",recordedParams.master);
             put("wizard_step",recordedStep+1);put("loopback_correction_used",calibrationUsed);put("latency_samples",int(p.mode==Mode::calibration?latency:usedLatency));
             put("input_peak_dbfs",db(rec.peak.load()));put("thd_h2_to_h10_percent",p.mode==Mode::sine?num(thd.thdPercent):juce::var());
@@ -235,16 +236,29 @@ public:
         mode.addItem("Stepped sine sweep",1);mode.addItem("Sine / THD",2);mode.addItem("Multitone",3);mode.addItem("Impulse",4);mode.setSelectedId(1);
         configureSlider(level,-80,-18,-40,1);configureSlider(tone,20,10000,1000,1);configureSlider(bass,-100,100,0,1);configureSlider(treble,-100,100,0,1);configureSlider(master,0,100,50,1);
         for(auto* c:std::initializer_list<juce::Component*>{&title,&setup,&safety,&message,&gainText,&modeText,&levelText,&toneText,&eqText,&mode,&level,&tone,&bass,&treble,&master,&start,&calibrate,&stop,&save,&previous,&next,&settings,&armed})addAndMakeVisible(c);
-        auto error=devices.initialise(1,1,nullptr,true);
-        if(error.isNotEmpty())say(error);
-        devices.addAudioCallback(&rec);
         selector=std::make_unique<juce::AudioDeviceSelectorComponent>(devices,1,1,1,1,false,false,false,false);addChildComponent(*selector);
-        settings.onClick=[this]{armed.setToggleState(false,juce::dontSendNotification);selector->setVisible(!selector->isVisible());resized();};
+        settings.onClick=[this]{
+            armed.setToggleState(false,juce::dontSendNotification);
+            if(!audioInitialized){
+                try {
+                    auto error=devices.initialise(1,1,nullptr,true);
+                    devices.addAudioCallback(&rec);
+                    audioInitialized=true;
+                    if(error.isNotEmpty())say("Audio setup: "+error);
+                    else say("Audio device initialized. Select exactly one input and one output.");
+                } catch(const std::exception& e) {
+                    say("Audio initialization failed: "+juce::String(e.what()));
+                } catch(...) {
+                    say("Audio initialization failed with an unknown error.");
+                }
+            }
+            selector->setVisible(!selector->isVisible());resized();
+        };
         start.onClick=[this]{begin(false);};calibrate.onClick=[this]{begin(true);};stop.onClick=[this]{rec.stop=true;};save.onClick=[this]{chooseExport();};
         previous.onClick=[this]{if(step>0){--step;exported=false;armed.setToggleState(false,juce::dontSendNotification);updateStep();}};next.onClick=[this]{if(step<24&&exported){++step;exported=false;armed.setToggleState(false,juce::dontSendNotification);updateStep();}};
         updateStep();startTimerHz(12);
     }
-    ~Panel() override {stopTimer();rec.stop=true;devices.removeAudioCallback(&rec);devices.closeAudioDevice();}
+    ~Panel() override {stopTimer();rec.stop=true;if(audioInitialized)devices.removeAudioCallback(&rec);devices.closeAudioDevice();}
     void resized() override {
         auto r=getLocalBounds().reduced(18);auto top=r.removeFromTop(42);title.setBounds(top.removeFromLeft(650));settings.setBounds(top.removeFromRight(145));
         setup.setBounds(r.removeFromTop(25));safety.setBounds(r.removeFromTop(28));
@@ -278,7 +292,7 @@ class Application : public juce::JUCEApplication {
     std::unique_ptr<Window> window;
 public:
     const juce::String getApplicationName() override{return "Rockman 424 Analyzer";}
-    const juce::String getApplicationVersion() override{return "0.1.0";}
+    const juce::String getApplicationVersion() override{return "0.1.2";}
     void initialise(const juce::String&) override{window=std::make_unique<Window>();}
     void shutdown() override{window.reset();}
 };
