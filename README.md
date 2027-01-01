@@ -17,3 +17,7 @@ cmake --build core-build
 ctest --test-dir core-build --output-on-failure
 ```
 Tests cover silence, finite output, extreme settings and master mute across four rates. They do not validate aliasing, fidelity, host behavior or the JUCE wrapper. Windows build and REAPER testing remain pending. No third-party repositories modified.
+
+## Project consolidation
+
+The original [424-preamp project](https://github.com/konradsobotadha-coder/424-preamp) and Rockman Preamp are now maintained as one project in this repository. The original 424 repository contained a single README and no additional source files, releases or open issues. Its original content is preserved in [docs/424-preamp-original.md](docs/424-preamp-original.md), with the original history retained at [commit `25ac414`](https://github.com/konradsobotadha-coder/424-preamp/commit/25ac41409973e9934d1cb301f637d86a318b9bdb). Rockman Preamp is the canonical repository for future development, releases and issue tracking.
